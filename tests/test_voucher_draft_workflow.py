@@ -313,6 +313,71 @@ class VoucherDraftWorkflowTests(unittest.TestCase):
         client = SimpleNamespace(finance=self.finance, partner=_FakePartner())
         self.workflow = VoucherDraftWorkflow(client, "104779")
 
+    def test_batch_reads_periods_and_existing_lines_once_for_many_writes(self):
+        period_name = 'api_fiscal_period__get_get__api__fiscal_fiscal_id__fiscal_period'
+        original = getattr(self.finance, period_name)
+        counter = Mock(wraps=original)
+        setattr(self.finance, period_name, counter)
+        self.workflow.get_lines = Mock(wraps=self.workflow.get_lines)
+        with self.workflow.batch(2265976208, ['2026-01-02','2026-11-24']):
+            for _ in range(20):
+                self.workflow.create_line({'LedgerId':2265976208,'FiscalDateDays':to_fiscal_date_int('2026-01-02')})
+        self.assertEqual(counter.call_count,1)
+        self.assertEqual(self.workflow.get_lines.call_count,1)
+        with self.workflow.batch(2265976208,['2026-11-24']):
+            pass
+        self.assertEqual(counter.call_count,2)
+        self.assertEqual(self.workflow.get_lines.call_count,2)
+
+    def test_batch_mixed_years_fail_before_writes_and_state_is_reset(self):
+        with self.assertRaises(VoucherDraftValidationError):
+            with self.workflow.batch(2265976208,['2025-12-31','2026-01-01']):
+                self.fail('Mixed batch entered')
+        self.assertEqual(self.finance.events,[])
+        self.assertIsNone(self.workflow._batch_periods)
+
+    def test_batch_rejects_other_year_ledger_and_nested_context_before_write(self):
+        with self.workflow.batch(2265976208,['2026-01-02']):
+            for ledger,day in [(2265976208,'2025-12-31'),(2181157620,'2026-01-02'),(2265976208,'2027-01-01')]:
+                with self.assertRaises(VoucherDraftValidationError):
+                    self.workflow.create_line({'LedgerId':ledger,'FiscalDateDays':to_fiscal_date_int(day)})
+            with self.assertRaises(VoucherDraftValidationError):
+                with self.workflow.batch(2265976208,['2026-01-02']):pass
+        self.assertEqual(self.finance.events,[])
+
+    def test_batch_update_cannot_escape_cleared_year(self):
+        with self.workflow.batch(2265976208,['2026-01-02']):
+            created=self.workflow.create_line({'LedgerId':2265976208,'FiscalDateDays':to_fiscal_date_int('2026-01-02')})
+            before=len(self.finance.events)
+            with self.assertRaises(VoucherDraftValidationError):
+                self.workflow.update_line(created['Id'],{'LedgerId':2265976208,'FiscalDateDays':to_fiscal_date_int('2025-12-31')})
+            self.assertEqual(len(self.finance.events),before)
+
+    def test_batch_uses_fiscal_boundaries_including_endpoints(self):
+        self.finance.periods=[{'Id':2026,'FiscalPeriodStartDays':to_fiscal_date_int('2025-07-01'),
+                              'FiscalPeriodEndDays':to_fiscal_date_int('2026-06-30')}]
+        with self.workflow.batch(2265976208,['2025-07-01','2026-06-30']):
+            for day in ['2025-07-01','2026-06-30']:
+                self.workflow.create_line({'LedgerId':2265976208,'FiscalDateDays':to_fiscal_date_int(day)})
+            with self.assertRaises(VoucherDraftValidationError):
+                self.workflow.create_line({'LedgerId':2265976208,'FiscalDateDays':to_fiscal_date_int('2026-07-01')})
+
+    def test_batch_exception_restores_single_call_validation(self):
+        with self.assertRaises(RuntimeError):
+            with self.workflow.batch(2265976208,['2026-01-02']):
+                raise RuntimeError('interrupted')
+        self.assertIsNone(self.workflow._batch_instance)
+        self.assertIsNone(self.workflow._batch_periods)
+        self.workflow.create_line({'LedgerId':2265976208,'FiscalDateDays':to_fiscal_date_int('2025-12-31')})
+        self.assertEqual(self.finance.ledgers[2265976208]['FiscalPeriodId'],2025)
+
+    def test_batch_rejects_existing_different_year(self):
+        self.workflow.create_line({'LedgerId':2265976208,'FiscalDateDays':to_fiscal_date_int('2025-12-31')})
+        before=len(self.finance.events)
+        with self.assertRaises(VoucherDraftValidationError):
+            with self.workflow.batch(2265976208,['2026-01-02']):pass
+        self.assertEqual(len(self.finance.events),before)
+
     def test_get_modified_history(self) -> None:
         payload = self.workflow.get_modified_history()
         self.assertEqual(payload["Count"], 1)

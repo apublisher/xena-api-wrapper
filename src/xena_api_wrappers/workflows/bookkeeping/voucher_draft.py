@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, ClassVar, cast
@@ -45,6 +46,8 @@ class VoucherDraftWorkflow:
     _ensure_xena_ui_is_happy: bool = True
     _fiscal_period_workflow: FiscalPeriodWorkflow | None = None
     _active_ledger_instance: _LedgerInstance | None = None
+    _batch_instance: _LedgerInstance | None = None
+    _batch_periods: list[dict[str, Any]] | None = None
 
     _CONVENIENCE_ALLOWED_KEYS = {
         "date",
@@ -528,11 +531,48 @@ class VoucherDraftWorkflow:
 
         # Resolve from the date before any write. A missing fiscal year is an
         # explicit FiscalPeriodNotFoundError; we never create fiscal years here.
-        period_id = self._fiscal_period_workflow.get_id_by_date(fiscal_date_days)
+        if self._batch_periods is not None:
+            matches = [p for p in self._batch_periods if self._fiscal_period_workflow._is_within_period(fiscal_date_days, p)]
+            if len(matches) != 1 or type(matches[0].get("Id")) is not int:
+                raise VoucherDraftValidationError("Posting date has no unique fiscal year in the batch snapshot")
+            period_id = matches[0]["Id"]
+        else:
+            period_id = self._fiscal_period_workflow.get_id_by_date(fiscal_date_days)
         return _LedgerInstance(ledger_id, period_id)
+
+    @contextmanager
+    def batch(self, ledger_id: int, dates: list[DateInput]):
+        """Validate one ledger/fiscal year once, then check each write locally.
+
+        All intended dates must be supplied before the first write. Do not share
+        this workflow between threads or change the ledger in Xena during the
+        context. Every new context reads and validates the live ledger again.
+        """
+        if self._batch_periods is not None:
+            raise VoucherDraftValidationError("Nested or concurrent draft batches are not supported")
+        if not isinstance(dates, list) or not dates or any(isinstance(d, bool) for d in dates):
+            raise VoucherDraftValidationError("A batch requires a non-empty list of posting dates")
+        if self._fiscal_period_workflow is None:
+            self._fiscal_period_workflow = FiscalPeriodWorkflow(self._client, self._fiscal_id)
+        try:
+            self._batch_periods = [dict(p) for p in self._fiscal_period_workflow._get_period_entities()]
+            days = [to_fiscal_date_int(d) for d in dates]
+            instance = self._resolve_ledger_instance(ledger_id, days[0])
+            if any(self._resolve_ledger_instance(ledger_id, d) != instance for d in days):
+                raise VoucherDraftValidationError("A draft batch must contain only one fiscal year")
+            self._prepare_ledger_for_date(ledger_id, days[0])
+            self._batch_instance = instance
+            yield self
+        finally:
+            self._batch_instance = None
+            self._batch_periods = None
 
     def _prepare_ledger_for_date(self, ledger_id: Any, fiscal_date_days: Any) -> _LedgerInstance:
         instance = self._resolve_ledger_instance(ledger_id, fiscal_date_days)
+        if self._batch_instance is not None:
+            if instance != self._batch_instance:
+                raise VoucherDraftValidationError("Posting is outside the batch's cleared ledger/fiscal year")
+            return instance
         period_id = instance.fiscal_period_id
         # VoucherId is a context-dependent lookup, not evidence that a draft row
         # can be ignored. Inspect all active rows, even those with VoucherId set.

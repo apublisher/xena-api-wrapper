@@ -1007,3 +1007,25 @@ server-side failures or mean the bank update did not execute.
 
 Empty successful responses still return `None`. A truncated successful response
 still raises a transport error, never an empty success. Updates are not retried.
+
+
+### Batch-scoped draft fiscal-year validation (1.8.2)
+
+```python
+with wrapper.voucher_draft.batch(ledger_id, [row["date"] for row in rows]):
+    for dto in prepared_dtos:
+        wrapper.voucher_draft.create_line(dto)
+```
+
+The context resolves all supplied dates before the first write, rejects mixed fiscal
+periods, checks existing draft lines and sets/verifies the ledger period once.
+Create and update calls inside it validate their ledger and posting date against
+that period locally, including dates not supplied initially. Fiscal period bounds
+are inclusive and may differ from calendar years. Each new batch reads fresh data;
+normal single calls keep their existing live checks. Exceptions always clear the
+batch state. No fiscal year is created automatically.
+
+Use one workflow per execution, under the caller's ledger lock. Nested/concurrent
+contexts on the same workflow are rejected. Do not change the shared ledger's year
+in Xena while a batch is running; this context cannot lock Xena's UI. The caller
+retains responsibility for duplicate protection and verifying created draft lines.
