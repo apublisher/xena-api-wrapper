@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from typing import Any, cast
+
+from ...core import DateInput, to_fiscal_date_int
+from ...core.payloads import as_dict, positive_int
 
 
 class TransactionError(ValueError):
@@ -18,10 +22,34 @@ class VoucherAmbiguousError(TransactionError):
 
 @dataclass
 class TransactionWorkflow:
-    """Workflow helper for transaction-centric voucher/detail endpoints."""
+    """Workflow helper for transaction details and date moves."""
 
     _client: Any
     _fiscal_id: str
+
+    def move_date(self, transaction_id: int, new_date: DateInput) -> dict[str, Any]:
+        """Reverse a transaction and repost it on a new fiscal date.
+
+        Xena deactivates the original transaction and creates a reversal and a
+        replacement transaction. The returned Id identifies the original, not
+        the replacement. Inspect Success, Errors and Messages before proceeding.
+        No automatic retry or follow-up lookup is performed.
+        """
+        positive_int(transaction_id, "transaction_id")
+        if isinstance(new_date, bool) or not isinstance(cast(object, new_date), (date, int, str)):
+            raise ValueError("new_date must be a date, datetime, fiscal-day integer or date string")
+        result = as_dict(
+            self._client.finance.api_transaction__put_economic_transaction_put__api__fiscal_fiscal_id__transaction_id(
+                id=transaction_id,
+                model={"newDate": to_fiscal_date_int(new_date)},
+                fiscal_id=self._fiscal_id,
+                timeout=30,
+            ),
+            TransactionError, "transaction date move",
+        )
+        if not isinstance(result.get("Success"), bool):
+            raise TransactionError("Unexpected transaction date move response: expected boolean Success")
+        return result
 
     def get_vouchers(
         self,

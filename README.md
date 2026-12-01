@@ -459,6 +459,42 @@ Wrapper-level facade methods are still available for compatibility:
 - `wrapper.get_posting_details(...)`
 - `wrapper.get_posting_details_by_voucher(...)`
 
+### Move a posted transaction to a new date
+
+The finance transaction workflow can reverse and repost a transaction:
+
+```python
+result = wrapper.transaction.move_date(
+    transaction_id=3295403453,
+    new_date="2026-01-02",
+)
+if not result["Success"]:
+    raise RuntimeError(f"Xena rejected the date move: {result}")
+
+# Re-read the voucher when you need the resulting transactions.
+transactions = wrapper.transaction.get_transactions_by_voucher(3295429820)
+```
+
+`move_date` takes a **transaction ID**, not a voucher ID or voucher number.
+It accepts the date inputs documented above and sends
+`PUT /Api/Fiscal/{fiscalId}/Transaction/{transactionId}` with only
+`{"newDate": <epoch-day integer>}`. The captured example used `20455` for
+2026-01-02.
+
+Xena deactivates the original transaction, creates a reversal on its old date,
+and creates a replacement on the new date. The full response is returned
+unchanged; its `Id` is the **original** transaction ID, not the replacement ID.
+The captured success response contained `Success: true`, `Messages: []` and
+`NewState: "Deactivated"`. No replacement ID is inferred from the voucher list.
+
+As with voucher bookkeeping, callers must inspect `Success`, `Errors` and
+`Messages`: `Success: false` is returned unchanged. A malformed response raises
+`TransactionError`; HTTP and transport errors propagate. The workflow performs
+one write with no automatic retry or follow-up reads. After a timeout, inspect
+the voucher before retrying because the write may already have completed.
+The browser capture verified a simple transaction without partner, article or
+VAT postings; closed-period and other business restrictions are left to Xena.
+
 ## Bookkeeping draft voucher usage (Kassekladd)
 
 ```python

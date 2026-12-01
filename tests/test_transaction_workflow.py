@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import json
 import unittest
+from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
+import requests
+from xena_api_wrappers import XenaApiWrapper
 from xena_api_wrappers.workflows.finance.transaction import (
+    TransactionError,
     TransactionWorkflow,
     VoucherAmbiguousError,
     VoucherNotFoundError,
@@ -182,6 +188,90 @@ class TransactionWorkflowTests(unittest.TestCase):
         payload = self.workflow.get_posting_details_by_voucher_number(15316)
         self.assertEqual(len(payload), 1)
         self.assertEqual(payload[0]["transaction_id"], 3020754631)
+
+
+class TransactionDateMoveTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.wrapper = XenaApiWrapper(access_token="test-token", fiscal_id="103145")
+        self.workflow = self.wrapper.transaction
+        self.response = requests.Response()
+        self.response.status_code = 200
+        self.result: dict[str, Any] = {
+            "Id": 3295403453,
+            "Messages": [],
+            "Success": True,
+            "NewState": "Deactivated",
+        }
+        self.response._content = json.dumps(self.result).encode("utf-8")
+        send_patch = patch.object(self.wrapper.client.session, "send", return_value=self.response)
+        self.send = send_patch.start()
+        self.addCleanup(send_patch.stop)
+
+    def test_move_date_uses_captured_request_and_preserves_original_id(self) -> None:
+        for value in (
+            date(2026, 1, 2),
+            datetime(2026, 1, 1, 23, 30, tzinfo=timezone.utc),
+            "2026-01-02",
+            "02.01.2026",
+            20455,
+        ):
+            with self.subTest(value=value):
+                self.send.reset_mock()
+                result = self.workflow.move_date(3295403453, value)
+                self.assertEqual(result, self.result)
+                self.send.assert_called_once()
+                request = self.send.call_args.args[0]
+                self.assertEqual(request.method, "PUT")
+                self.assertEqual(
+                    request.url,
+                    "https://my.xena.biz/Api/Fiscal/103145/Transaction/3295403453",
+                )
+                self.assertEqual(json.loads(request.body), {"newDate": 20455})
+                self.assertEqual(request.headers["Content-Type"], "application/json")
+                self.assertEqual(self.send.call_args.kwargs["timeout"], 30)
+
+    def test_invalid_inputs_do_not_send_requests(self) -> None:
+        invalid_ids: list[Any] = [0, -1, True, "3295403453", None]
+        for transaction_id in invalid_ids:
+            with self.subTest(transaction_id=transaction_id), self.assertRaises(ValueError):
+                self.workflow.move_date(transaction_id, "2026-01-02")
+        invalid_dates: list[Any] = [True, None, 20455.5, "", "2026-02-30", "not-a-date"]
+        for new_date in invalid_dates:
+            with self.subTest(new_date=new_date), self.assertRaises(ValueError):
+                self.workflow.move_date(3295403453, new_date)
+        self.send.assert_not_called()
+
+    def test_business_failure_is_returned_unchanged(self) -> None:
+        failure: dict[str, Any] = {
+            "Success": False, "Errors": ["Period is closed"], "Messages": ["Rejected"],
+        }
+        self.response._content = json.dumps(failure).encode("utf-8")
+        self.assertEqual(self.workflow.move_date(3295403453, "2026-01-02"), failure)
+        self.send.assert_called_once()
+
+    def test_malformed_result_raises_without_retry(self) -> None:
+        invalid_results: list[Any] = [
+            [], {}, {"Success": "true"}, {"Success": 1}, "unexpected response",
+        ]
+        for result in invalid_results:
+            with self.subTest(result=result):
+                self.send.reset_mock()
+                self.response._content = json.dumps(result).encode("utf-8")
+                with self.assertRaises(TransactionError):
+                    self.workflow.move_date(3295403453, "2026-01-02")
+                self.send.assert_called_once()
+
+    def test_http_failure_propagates_without_retry(self) -> None:
+        self.response.status_code = 400
+        with self.assertRaises(requests.HTTPError):
+            self.workflow.move_date(3295403453, "2026-01-02")
+        self.send.assert_called_once()
+
+    def test_timeout_propagates_without_retry(self) -> None:
+        self.send.side_effect = requests.Timeout("Response not received")
+        with self.assertRaises(requests.Timeout):
+            self.workflow.move_date(3295403453, "2026-01-02")
+        self.send.assert_called_once()
 
 
 if __name__ == "__main__":
