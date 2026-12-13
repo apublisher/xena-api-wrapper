@@ -5,7 +5,8 @@ from typing import Any
 from urllib.parse import quote, urlencode
 
 from ...core.authentication import require_bearer
-from ...core.payloads import as_dict, positive_int
+from ...core.dates import DateInput, to_fiscal_date_int
+from ...core.payloads import as_dict, boolean_param, extract_entities, non_negative_int, positive_int
 
 
 class DocumentError(ValueError):
@@ -18,6 +19,65 @@ class DocumentWorkflow:
 
     _client: Any
     _fiscal_id: str
+
+    def _page_options(self, page: int, page_size: int, show_deactivated: bool) -> dict[str, Any]:
+        require_bearer(self._client)
+        boolean_param(show_deactivated, "show_deactivated")
+        return {
+            "fiscal_id": self._fiscal_id,
+            "list_options_page": non_negative_int(page, "page"),
+            "list_options_page_size": positive_int(page_size, "page_size"),
+            "list_options_force_no_paging": False,
+            "list_options_show_deactivated": show_deactivated,
+            "timeout": 30,
+            "allow_redirects": False,
+        }
+
+    @staticmethod
+    def _page(payload: Any, page_size: int) -> dict[str, Any]:
+        data = as_dict(payload, DocumentError, "Document page")
+        rows = extract_entities(data, DocumentError, "Document page")
+        if len(rows) > page_size:
+            raise DocumentError("Document page exceeds the requested page size")
+        if "Count" in data and (type(data["Count"]) is not int or data["Count"] < 0):
+            raise DocumentError("Invalid document count")
+        return data
+
+    def search(
+        self, *, query_string: str | None = None, date_from: DateInput | None = None,
+        date_to: DateInput | None = None, voucher_id: int | None = None,
+        page: int = 0, page_size: int = 50, show_deactivated: bool = False,
+    ) -> dict[str, Any]:
+        """Search the fiscal document library or only attachments on one voucher."""
+        options = self._page_options(page, page_size, show_deactivated)
+        if query_string is not None and not isinstance(query_string, str):
+            raise ValueError("query_string must be text")
+        if isinstance(date_from, bool) or isinstance(date_to, bool):
+            raise ValueError("Expected fiscal dates")
+        start = to_fiscal_date_int(date_from) if date_from is not None else None
+        end = to_fiscal_date_int(date_to) if date_to is not None else None
+        if start is not None and end is not None and start > end:
+            raise ValueError("date_from must not exceed date_to")
+        options.update(query_string=query_string, date_from=start, date_to=end)
+        api = self._client.document
+        if voucher_id is None:
+            payload = api.api_document__get_get__api__fiscal_fiscal_id__document(**options)
+        else:
+            payload = api.api_document__get_by_type_get__api__fiscal_fiscal_id_type_parent_id__document(
+                type="Voucher", parent_id=positive_int(voucher_id, "voucher_id"), **options,
+            )
+        return self._page(payload, page_size)
+
+    def get_relations(
+        self, document_id: int, *, page: int = 0, page_size: int = 50,
+        show_deactivated: bool = False,
+    ) -> dict[str, Any]:
+        """Return one page of current links for a document in the active fiscal context."""
+        options = self._page_options(page, page_size, show_deactivated)
+        payload = self._client.document.api_document__get_relation_get__api__fiscal_fiscal_id__document_id__relation(
+            id=positive_int(document_id, "document_id"), **options,
+        )
+        return self._page(payload, page_size)
 
     def get_by_id(self, document_id: int) -> dict[str, Any]:
         require_bearer(self._client)

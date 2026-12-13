@@ -122,6 +122,26 @@ oauth_wrapper = XenaApiWrapper(access_token=access_token, fiscal_id=fiscal_id)
 oauth_wrapper.reconciliation.sync_bank_transactions()
 ```
 
+## Search the document library (OAuth required)
+
+Use a bearer wrapper bound to one fiscal context. Search returns the original
+validated page, including Entities and any Count. Page numbers start at zero.
+The document library and a user's registration inbox are separate lists.
+
+```python
+page = wrapper.document.search(
+    query_string="invoice", date_from="2026-01-01", date_to="2026-01-31",
+    page=0, page_size=50,
+)
+attachments = wrapper.document.search(voucher_id=123)
+links = wrapper.document.get_relations(456)
+```
+
+Use the voucher ID, not the displayed voucher number. The optional date bounds
+use fiscal epoch days. Verify the date field and matching semantics against the
+Xena UI before drawing conclusions about missing documents. These calls only
+read metadata. Uploads and new attachment links are outside these methods.
+
 ## Document-based voucher registration (OAuth required)
 
 The document-based workflow has three distinct entry points:

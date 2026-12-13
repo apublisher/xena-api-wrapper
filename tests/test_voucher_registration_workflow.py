@@ -288,6 +288,51 @@ class RegistrationTests(_WorkflowTestCase):
 
 
 class DocumentTests(_WorkflowTestCase):
+    def test_library_search(self) -> None:
+        page = {"Count": 11, "Entities": [{"Id": 123}]}
+        self.session.reply(page)
+        result = self.wrapper.document.search(
+            query_string="A & B", date_from="1970-01-01", date_to="02.01.1970",
+            page=1, page_size=10, show_deactivated=True,
+        )
+        self.assertEqual(result, page)
+        url = urlsplit(self.session.calls[0].url or "")
+        self.assertEqual(url.path, "/Api/Fiscal/42/Document")
+        self.assertEqual(parse_qs(url.query), {
+            "queryString": ["A & B"], "dateFrom": ["0"], "dateTo": ["1"],
+            "listOptions.page": ["1"], "listOptions.pageSize": ["10"],
+            "listOptions.forceNoPaging": ["False"], "listOptions.showDeactivated": ["True"],
+        })
+
+    def test_voucher_and_relation_search(self) -> None:
+        self.session.reply({"Count": 1, "Entities": [{"Id": 23}]})
+        self.session.reply({"Count": 0, "Entities": []})
+        self.wrapper.document.search(voucher_id=8)
+        self.wrapper.document.get_relations(23)
+        self.assertEqual([urlsplit(c.url or "").path for c in self.session.calls], [
+            "/Api/Fiscal/42/Voucher/8/Document", "/Api/Fiscal/42/Document/23/Relation",
+        ])
+        self.assertTrue(all(c.method == "GET" for c in self.session.calls))
+
+    def test_search_requires_oauth_and_valid_options(self) -> None:
+        docs = XenaApiWrapper(api_key="synthetic", fiscal_id="42").document
+        with self.assertRaises(OAuthRequiredError):
+            docs.search()
+        with self.assertRaises(OAuthRequiredError):
+            docs.get_relations(1)
+        for options in ({"page": -1}, {"page_size": 0}, {"voucher_id": True},
+                        {"date_from": 3, "date_to": 2}, {"date_to": False}):
+            with self.assertRaises(ValueError):
+                self.wrapper.document.search(**options)
+        self.assertEqual(self.session.calls, [])
+
+    def test_bad_document_pages_are_not_empty_searches(self) -> None:
+        for page in ({"Entities": [1]}, {"Count": False, "Entities": []},
+                     {"Entities": [{}, {}]}, {"Count": 1}):
+            self.session.reply(page)
+            with self.assertRaises(DocumentError):
+                self.wrapper.document.search(page_size=1)
+
     def test_document_and_last_version_use_distinct_ids(self) -> None:
         self.session.reply({"Id": 20, "LastVersionId": 21})
         self.assertEqual(self.wrapper.document.get_by_id(20)["LastVersionId"], 21)
