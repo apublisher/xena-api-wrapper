@@ -134,6 +134,7 @@ page = wrapper.document.search(
     page=0, page_size=50,
 )
 attachments = wrapper.document.search(voucher_id=123)
+line_files = wrapper.document.search(ledger_line_id=789)
 links = wrapper.document.get_relations(456)
 ```
 
@@ -141,6 +142,51 @@ Use the voucher ID, not the displayed voucher number. The optional date bounds
 use fiscal epoch days. Verify the date field and matching semantics against the
 Xena UI before drawing conclusions about missing documents. These calls only
 read metadata. Uploads and new attachment links are outside these methods.
+
+## Upload a document (OAuth required)
+
+Each call sends **one file** to the active company. Use only an authorized
+target and a plain filename. The wrapper sends bytes, never a local path.
+Choose exactly one method for the intended destination.
+
+| Method on wrapper.document | Identifier | Relation |
+| --- | --- | --- |
+| upload_to_inbox | resource_id | ResourceInbox |
+| upload_to_ledger_line | ledger_line_id | LedgerLine |
+| upload_to_voucher | voucher_id | Voucher |
+
+Use internal Xena IDs. A resource ID identifies the destination inbox, not an
+existing inbox item. A ledger line ID is distinct from a journal ID. A voucher
+ID is distinct from its displayed number.
+
+```python
+from pathlib import Path
+from xena_api_wrappers.workflows.document import DocumentUploadUncertain
+
+file = Path("invoice.pdf")
+try:
+    receipt = wrapper.document.upload_to_inbox(
+        resource_id=resource_id, filename=file.name, content=file.read_bytes(),
+    )
+except DocumentUploadUncertain:
+    # Inspect the destination before deciding whether another submission is needed.
+    raise
+```
+
+The result records fiscal_id, relation_type, relation_id and assigned_id.
+Treat assigned_id as the server acknowledgement. Check the target independently
+with registration_inbox.get_all(resource_id=...) or document.search with the
+appropriate line or voucher ID, following pagination. Do not infer a document
+version or an inbox item ID from the acknowledgement. No bookkeeping or summary
+request is made. No automatic retry is performed by the wrapper. Do not configure
+a custom transport to replay uploads.
+
+The 2026-12-14 browser session confirmed all three multipart POST routes.
+For ResourceInbox, DevTools showed a binary `files[]` part, an empty
+`documentFolderId=` query parameter and a one-element JSON result array.
+The other two targets use this same contract provisionally. A specific folder
+can be requested with a positive document_folder_id, which was not exercised
+in the browser. Live wrapper writes have not been tested.
 
 ## Document-based voucher registration (OAuth required)
 
