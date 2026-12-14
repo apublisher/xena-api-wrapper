@@ -18,7 +18,9 @@ from xena_api_wrappers.workflows.bookkeeping import (
     VoucherRegistrationError,
     VoucherRegistrationWorkflow,
 )
-from xena_api_wrappers.workflows.document import DocumentError
+from xena_api_wrappers.workflows.document import (
+    DocumentError, DocumentUploadResult, DocumentUploadUncertain,
+)
 
 
 class _RecordingSession(requests.Session):
@@ -287,7 +289,154 @@ class RegistrationTests(_WorkflowTestCase):
             self.assertFalse(hasattr(self.workflow, name))
 
 
+class DocumentUploadTests(_WorkflowTestCase):
+    result = {"AssignedId": 88, "StatusCode": 200, "Success": True, "Errors": [], "Messages": []}
+    pdf = b"%PDF-1.4\nsynthetic\x00\xff"
+
+    def test_upload_targets_and_multipart(self) -> None:
+        from email import policy
+        from email.parser import BytesParser
+
+        self.session.headers["Content-Type"] = "application/json"
+        docs = self.wrapper.document
+        for relation, upload in (
+            ("ResourceInbox", docs.upload_to_inbox),
+            ("LedgerLine", docs.upload_to_ledger_line),
+            ("Voucher", docs.upload_to_voucher),
+        ):
+            with self.subTest(relation=relation):
+                self.session.reply([self.result])
+                result = upload(17, filename="Testbilag.pdf", content=self.pdf)
+                self.assertEqual(result, DocumentUploadResult("42", relation, 17, 88))
+                req = self.session.calls[-1]
+                self.assertEqual(req.method, "POST")
+                self.assertEqual(
+                    req.url, f"https://my.xena.biz/Api/Blob/Fiscal/42/{relation}/17?documentFolderId=",
+                )
+                self.assertEqual(req.headers["Authorization"], "Bearer test-access-token")
+                self.assertNotIn("XenaAPIKey", req.headers)
+                self.assertEqual(self.session.headers["Content-Type"], "application/json")
+                header = req.headers["Content-Type"]
+                self.assertTrue(header.startswith("multipart/form-data; boundary="))
+                assert isinstance(req.body, bytes)
+                message = BytesParser(policy=policy.default).parsebytes(
+                    f"Content-Type: {header}\r\n\r\n".encode() + req.body
+                )
+                part, = message.iter_parts()
+                self.assertEqual(part.get_param("name", header="content-disposition"), "files[]")
+                self.assertEqual(part.get_filename(), "Testbilag.pdf")
+                self.assertEqual(part.get_content_type(), "application/pdf")
+                self.assertEqual(part.get_payload(decode=True), self.pdf)
+        self.assertEqual(len(self.session.calls), 3)
+
+    def test_selected_folder(self) -> None:
+        self.session.reply([self.result])
+        self.wrapper.document.upload_to_voucher(
+            17, filename="image.png", content=b"picture", document_folder_id=123,
+        )
+        self.assertEqual(urlsplit(self.session.calls[0].url or "").query, "documentFolderId=123")
+
+    def test_invalid_upload_does_not_send(self) -> None:
+        docs = self.wrapper.document
+        options = {"filename": "file.pdf", "content": self.pdf, "resource_id": 1}
+        for change in (
+            {"filename": ""}, {"filename": "../file.pdf"}, {"filename": "a\\b.pdf"},
+            {"filename": "abc\r\nheader"}, {"content": b""}, {"content": "path"},
+            {"resource_id": True}, {"resource_id": -1}, {"document_folder_id": 0},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                docs.upload_to_inbox(**{**options, **change})
+        with self.assertRaises(OAuthRequiredError):
+            XenaApiWrapper(api_key="synthetic", fiscal_id="42").document.upload_to_inbox(**options)
+        self.wrapper.client.fiscal_id = "43"
+        with self.assertRaises(DocumentError):
+            docs.upload_to_inbox(**options)
+        self.assertFalse(self.session.calls)
+
+    def test_unconfirmed_outcomes_never_repeat_or_echo_response(self) -> None:
+        for code, body in (
+            (302, [self.result]), (500, "private"), (200, []), (200, self.result),
+            (200, [self.result, self.result]), (200, [None]),
+            (200, [{**self.result, "AssignedId": True}]),
+            (200, [{**self.result, "AssignedId": 0}]),
+            (200, [{**self.result, "StatusCode": 400}]),
+            (200, [{**self.result, "Success": False}]),
+            (200, [{**self.result, "Errors": ["private"]}]),
+        ):
+            with self.subTest(code=code, body=body):
+                before = len(self.session.calls)
+                self.session.reply(body, code)
+                with self.assertRaises(DocumentUploadUncertain) as error:
+                    self.wrapper.document.upload_to_inbox(1, filename="file.pdf", content=self.pdf)
+                self.assertNotIn("private", str(error.exception))
+                self.assertEqual(len(self.session.calls), before + 1)
+
+    def test_timeout_is_not_retried(self) -> None:
+        with patch.object(self.session, "send", side_effect=requests.Timeout("private")) as send:
+            with self.assertRaises(DocumentUploadUncertain) as error:
+                self.wrapper.document.upload_to_ledger_line(1, filename="file.pdf", content=self.pdf)
+            self.assertNotIn("private", str(error.exception))
+            send.assert_called_once()
+            self.assertFalse(send.call_args.kwargs["allow_redirects"])
+
+    def test_read_back_ledger_line(self) -> None:
+        self.session.reply({"Count": 1, "Entities": [{"Id": 88}]})
+        page = self.wrapper.document.search(ledger_line_id=17, page_size=5)
+        self.assertEqual(page["Entities"][0]["Id"], 88)
+        url = urlsplit(self.session.calls[0].url or "")
+        self.assertEqual(url.path, "/Api/Fiscal/42/LedgerLine/17/Document")
+        self.assertEqual(parse_qs(url.query)["pageSize"], ["5"])
+        with self.assertRaises(DocumentError):
+            self.wrapper.document.search(ledger_line_id=17, voucher_id=42)
+        self.assertEqual(len(self.session.calls), 1)
+
+
 class DocumentTests(_WorkflowTestCase):
+    def test_library_search(self) -> None:
+        page = {"Count": 11, "Entities": [{"Id": 123}]}
+        self.session.reply(page)
+        result = self.wrapper.document.search(
+            query_string="A & B", date_from="1970-01-01", date_to="02.01.1970",
+            page=1, page_size=10, show_deactivated=True,
+        )
+        self.assertEqual(result, page)
+        url = urlsplit(self.session.calls[0].url or "")
+        self.assertEqual(url.path, "/Api/Fiscal/42/Document")
+        self.assertEqual(parse_qs(url.query), {
+            "queryString": ["A & B"], "dateFrom": ["0"], "dateTo": ["1"],
+            "page": ["1"], "pageSize": ["10"],
+            "forceNoPaging": ["false"], "showDeactivated": ["true"],
+        })
+
+    def test_voucher_and_relation_search(self) -> None:
+        self.session.reply({"Count": 1, "Entities": [{"Id": 23}]})
+        self.session.reply({"Count": 0, "Entities": []})
+        self.wrapper.document.search(voucher_id=8)
+        self.wrapper.document.get_relations(23)
+        self.assertEqual([urlsplit(c.url or "").path for c in self.session.calls], [
+            "/Api/Fiscal/42/Voucher/8/Document", "/Api/Fiscal/42/Document/23/Relation",
+        ])
+        self.assertTrue(all(c.method == "GET" for c in self.session.calls))
+
+    def test_search_requires_oauth_and_valid_options(self) -> None:
+        docs = XenaApiWrapper(api_key="synthetic", fiscal_id="42").document
+        with self.assertRaises(OAuthRequiredError):
+            docs.search()
+        with self.assertRaises(OAuthRequiredError):
+            docs.get_relations(1)
+        for options in ({"page": -1}, {"page_size": 0}, {"voucher_id": True},
+                        {"date_from": 3, "date_to": 2}, {"date_to": False}):
+            with self.assertRaises(ValueError):
+                self.wrapper.document.search(**options)
+        self.assertEqual(self.session.calls, [])
+
+    def test_bad_document_pages_are_not_empty_searches(self) -> None:
+        for page in ({"Entities": [1]}, {"Count": False, "Entities": []},
+                     {"Entities": [{}, {}]}, {"Count": 1}):
+            self.session.reply(page)
+            with self.assertRaises(DocumentError):
+                self.wrapper.document.search(page_size=1)
+
     def test_document_and_last_version_use_distinct_ids(self) -> None:
         self.session.reply({"Id": 20, "LastVersionId": 21})
         self.assertEqual(self.wrapper.document.get_by_id(20)["LastVersionId"], 21)

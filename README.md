@@ -122,6 +122,79 @@ oauth_wrapper = XenaApiWrapper(access_token=access_token, fiscal_id=fiscal_id)
 oauth_wrapper.reconciliation.sync_bank_transactions()
 ```
 
+Version 1.10.0 adds document search and OAuth uploads to journal lines, posted vouchers and resource inboxes. Its runtime code matches the live-tested 1.10.0rc1 wheel.
+
+## Search the document library (OAuth required)
+
+Use a bearer wrapper bound to one fiscal context. Search returns the original
+validated page, including Entities and any Count. Page numbers start at zero.
+The document library and a user's registration inbox are separate lists.
+
+```python
+page = wrapper.document.search(
+    query_string="invoice", date_from="2026-01-01", date_to="2026-01-31",
+    page=0, page_size=50,
+)
+attachments = wrapper.document.search(voucher_id=123)
+line_files = wrapper.document.search(ledger_line_id=789)
+links = wrapper.document.get_relations(456)
+```
+
+Use the voucher ID, not the displayed voucher number. The optional date bounds
+use fiscal epoch days. Verify the date field and matching semantics against the
+Xena UI before drawing conclusions about missing documents. These calls only
+read metadata. Uploads and new attachment links are outside these methods.
+
+## Upload a document (OAuth required)
+
+Each call sends **one file** to the active company. Use only an authorized
+target and a plain filename. The wrapper sends bytes, never a local path.
+Choose exactly one method for the intended destination.
+
+| Method on wrapper.document | Identifier | Relation |
+| --- | --- | --- |
+| upload_to_inbox | resource_id | ResourceInbox |
+| upload_to_ledger_line | ledger_line_id | LedgerLine |
+| upload_to_voucher | voucher_id | Voucher |
+
+Use internal Xena IDs. A resource ID identifies the destination inbox, not an
+existing inbox item. A ledger line ID is distinct from a journal ID. A voucher
+ID is distinct from its displayed number.
+
+```python
+from pathlib import Path
+from xena_api_wrappers.workflows.document import DocumentUploadUncertain
+
+file = Path("invoice.pdf")
+try:
+    receipt = wrapper.document.upload_to_inbox(
+        resource_id=resource_id, filename=file.name, content=file.read_bytes(),
+    )
+except DocumentUploadUncertain:
+    # Inspect the destination before deciding whether another submission is needed.
+    raise
+```
+
+The result records fiscal_id, relation_type, relation_id and assigned_id.
+Treat assigned_id as the server acknowledgement. Check the target independently
+with registration_inbox.get_all(resource_id=...) or document.search with the
+appropriate line or voucher ID, following pagination. Do not infer a document
+version or an inbox item ID from the acknowledgement. No bookkeeping or summary
+request is made. No automatic retry is performed by the wrapper. Do not configure
+a custom transport to replay uploads.
+
+On 2026-12-14 the 1.10.0rc1 wheel was exercised in an
+isolated process with a host-managed OAuth session against live Xena.
+All three targets accepted a single PDF as `files[]` with an empty
+`documentFolderId=`. For each upload, the one-element response confirmed
+success and AssignedId matched the document ID on independent readback.
+The downloaded original matched the input SHA-256 for all three targets.
+The unbooked journal line accepted an attachment without any posting or
+summary call. The inbox acquired exactly one new active item.
+
+Explicit folder selection, other file types and failure responses have
+only been tested offline. Do not replay these live writes in automated tests.
+
 ## Document-based voucher registration (OAuth required)
 
 The document-based workflow has three distinct entry points:

@@ -20,7 +20,7 @@ from .bookkeeping import (
 	RegistrationInboxError,
 	RegistrationInboxWorkflow,
 )
-from .document import DocumentError, DocumentWorkflow
+from .document import DocumentError, DocumentUploadResult, DocumentUploadUncertain, DocumentWorkflow
 from .reconciliation import ReconciliationError, ReconciliationWorkflow
 from .partner import (
 	PartnerAddressDTO,
@@ -99,6 +99,8 @@ __all__ = [
 	"RegistrationInboxError",
 	"RegistrationInboxWorkflow",
 	"DocumentError",
+	"DocumentUploadResult",
+	"DocumentUploadUncertain",
 	"DocumentWorkflow",
 	"ReconciliationError",
 	"ReconciliationWorkflow",
