@@ -181,12 +181,17 @@ version or an inbox item ID from the acknowledgement. No bookkeeping or summary
 request is made. No automatic retry is performed by the wrapper. Do not configure
 a custom transport to replay uploads.
 
-The 2026-12-14 browser session confirmed all three multipart POST routes.
-For ResourceInbox, DevTools showed a binary `files[]` part, an empty
-`documentFolderId=` query parameter and a one-element JSON result array.
-The other two targets use this same contract provisionally. A specific folder
-can be requested with a positive document_folder_id, which was not exercised
-in the browser. Live wrapper writes have not been tested.
+On 2026-12-14 the 1.10.0rc1 wheel was exercised in an
+isolated process with a host-managed OAuth session against live Xena.
+All three targets accepted a single PDF as `files[]` with an empty
+`documentFolderId=`. For each upload, the one-element response confirmed
+success and AssignedId matched the document ID on independent readback.
+The downloaded original matched the input SHA-256 for all three targets.
+The unbooked journal line accepted an attachment without any posting or
+summary call. The inbox acquired exactly one new active item.
+
+Explicit folder selection, other file types and failure responses have
+only been tested offline. Do not replay these live writes in automated tests.
 
 ## Document-based voucher registration (OAuth required)
 
