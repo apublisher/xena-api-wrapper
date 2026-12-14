@@ -122,6 +122,8 @@ oauth_wrapper = XenaApiWrapper(access_token=access_token, fiscal_id=fiscal_id)
 oauth_wrapper.reconciliation.sync_bank_transactions()
 ```
 
+Version 1.10.0 adds document search and OAuth uploads to journal lines, posted vouchers and resource inboxes. Its runtime code matches the live-tested 1.10.0rc1 wheel.
+
 ## Search the document library (OAuth required)
 
 Use a bearer wrapper bound to one fiscal context. Search returns the original
